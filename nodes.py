@@ -179,6 +179,38 @@ class LoadEXRFrames:
         
         return (rgb, mask, batch_size, start_frame)
 
+# Shared constants for EXR options
+EXR_PRECISIONS = ["float32", "float16"]
+EXR_COMPRESSIONS = [
+    "PIZ", "ZIPS (zip1)", "ZIP (zip16)", "NONE", "RLE",
+    "PXR24", "B44", "B44A", "DWAA", "DWAB"
+]
+
+EXR_PRECISION_MAP = {
+    "float32": cv.IMWRITE_EXR_TYPE_FLOAT,
+    "float16": cv.IMWRITE_EXR_TYPE_HALF
+}
+
+EXR_COMPRESSION_MAP = {
+    "NONE": cv.IMWRITE_EXR_COMPRESSION_NO,
+    "ZIPS (zip1)": cv.IMWRITE_EXR_COMPRESSION_ZIPS,
+    "ZIP (zip16)": cv.IMWRITE_EXR_COMPRESSION_ZIP,
+    "RLE": cv.IMWRITE_EXR_COMPRESSION_RLE,
+    "PIZ": cv.IMWRITE_EXR_COMPRESSION_PIZ,
+    "PXR24": cv.IMWRITE_EXR_COMPRESSION_PXR24,
+    "B44": cv.IMWRITE_EXR_COMPRESSION_B44,
+    "B44A": cv.IMWRITE_EXR_COMPRESSION_B44A,
+    "DWAA": cv.IMWRITE_EXR_COMPRESSION_DWAA,
+    "DWAB": cv.IMWRITE_EXR_COMPRESSION_DWAB
+}
+
+def get_exr_params(precision, compression):
+    """Helper to generate OpenCV parameters for EXR saving"""
+    return [
+        cv.IMWRITE_EXR_TYPE, EXR_PRECISION_MAP.get(precision, cv.IMWRITE_EXR_TYPE_HALF),
+        cv.IMWRITE_EXR_COMPRESSION, EXR_COMPRESSION_MAP.get(compression, cv.IMWRITE_EXR_COMPRESSION_PIZ)
+    ]
+
 class SaveEXR:
     def __init__(self):
         self.output_dir = folder_paths.get_output_directory()
@@ -190,12 +222,14 @@ class SaveEXR:
             "required": {
                 "images": ("IMAGE",),
                 "filename_prefix": ("STRING", {"default": "ComfyUI"}),
-                "tonemap": (["linear", "sRGB", "Reinhard"], {"default": "sRGB"}),
+                "tonemap": (["linear", "sRGB", "Reinhard"], {"default": "linear"}),
                 "version": ("INT", {"default": 1, "min": -1, "max": 999}),
                 "start_frame": ("INT", {"default": 1001, "min": 0, "max": 99999999}),
                 "frame_pad": ("INT", {"default": 4, "min": 1, "max": 8}),
                 "save_workflow": (["ui", "api", "ui + api", "none"],),
                 "create_path_if_missing": ("BOOLEAN", {"default": False}),
+                "precision": (EXR_PRECISIONS, {"default": "float16"}),
+                "compression": (EXR_COMPRESSIONS, {"default": "ZIP (zip16)"}),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -210,30 +244,32 @@ class SaveEXR:
 
     CATEGORY = "HQ-Image-Save"
 
-    def save_images(self, images, filename_prefix, tonemap, version, start_frame, frame_pad, save_workflow, create_path_if_missing, prompt=None, extra_pnginfo=None):
+    def save_images(self, images, filename_prefix, tonemap, precision, compression, version, start_frame, frame_pad,
+                    save_workflow, create_path_if_missing, prompt=None, extra_pnginfo=None):
         useabs = os.path.isabs(filename_prefix)
         if not useabs:
-            full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0])
+            full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
+                filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[0])
         results = list()
-        
+
         linear = images.cpu().numpy().astype(np.float32)
         if tonemap != "linear":
-            sRGBtoLinear(linear[...,:3]) # only convert RGB, not Alpha
+            sRGBtoLinear(linear[..., :3])  # only convert RGB, not Alpha
         if tonemap == "Reinhard":
-            linear[...,:3] = np.clip(linear[...,:3], 0, 0.999999)
-            linear[...,:3] = -linear[...,:3] / (linear[...,:3] - 1)
-        
+            linear[..., :3] = np.clip(linear[..., :3], 0, 0.999999)
+            linear[..., :3] = -linear[..., :3] / (linear[..., :3] - 1)
+
         bgr = linear.copy()
-        bgr[:,:,:,0] = linear[:,:,:,2] # flip RGB to BGR for opencv
-        bgr[:,:,:,2] = linear[:,:,:,0]
+        bgr[:, :, :, 0] = linear[:, :, :, 2]  # flip RGB to BGR for opencv
+        bgr[:, :, :, 2] = linear[:, :, :, 0]
         if bgr.shape[-1] > 3:
-            bgr[:,:,:,3] = np.clip(1 - linear[:,:,:,3], 0, 1) # invert alpha
-        
+            bgr[:, :, :, 3] = np.clip(1 - linear[:, :, :, 3], 0, 1)  # invert alpha
+
         if version < 0:
             ver = ""
         else:
             ver = f"_v{version:03}"
-        
+
         if useabs:
             basepath = filename_prefix
             if os.path.basename(filename_prefix) == "":
@@ -245,12 +281,18 @@ class SaveEXR:
                     os.makedirs(dirpath, exist_ok=True)
                 else:
                     raise Exception("Directory does not exist: " + dirpath)
-        
+
         batch_size = linear.shape[0]
-        if PROGRESS_BAR_ENABLED and batch_size > 1:
+
+        # NOTE: Assuming PROGRESS_BAR_ENABLED is defined globally in your actual file
+        if 'PROGRESS_BAR_ENABLED' in globals() and PROGRESS_BAR_ENABLED and batch_size > 1:
             pbar = ProgressBar(batch_size)
         else:
             pbar = None
+
+        # Fetch OpenCV parameters
+        exr_params = get_exr_params(precision, compression)
+
         for i in trange(batch_size, desc="saving images"):
             if useabs:
                 writepath = basepath + ver + f".{str(start_frame + i).zfill(frame_pad)}.exr"
@@ -258,29 +300,39 @@ class SaveEXR:
                 file = f"{filename}_{counter:05}_.exr"
                 writepath = os.path.join(full_output_folder, file)
                 counter += 1
-            
+
             if os.path.exists(writepath):
                 raise Exception("File exists already, stopping to avoid overwriting")
-            cv.imwrite(writepath, bgr[i])
-            
+
+            # Pass the exr_params list to cv.imwrite here
+            cv.imwrite(writepath, bgr[i], exr_params)
+
             if i < 1 and save_workflow != "none":
                 api_json = prompt if "api" in save_workflow else None
                 ui_json = extra_pnginfo if "ui" in save_workflow else None
                 write_workflow(writepath, prompt=api_json, extra_pnginfo=ui_json)
-            
+
             if pbar is not None:
                 pbar.update(1)
 
-        return { "ui": { "images": results } }
+        return {"ui": {"images": results}}
 
-def safe_write_exr(writepath, overwrite, img):
+
+def safe_write_exr(writepath, overwrite, img, exr_params=None):
     if os.path.exists(writepath):
         if overwrite:
-            cv.imwrite(writepath, img)
+            if exr_params is not None:
+                cv.imwrite(writepath, img, exr_params)
+            else:
+                cv.imwrite(writepath, img)
         else:
             print(f"File {writepath} exists, skipping to avoid overwriting")
     else:
-        cv.imwrite(writepath, img)
+        if exr_params is not None:
+            cv.imwrite(writepath, img, exr_params)
+        else:
+            cv.imwrite(writepath, img)
+
 
 class SaveEXRFrames:
     def __init__(self):
@@ -292,10 +344,12 @@ class SaveEXRFrames:
             "required": {
                 "images": ("IMAGE",),
                 "filepath": ("STRING", {"default": "path/to/frame%04d.exr"}),
-                "tonemap": (["linear", "sRGB", "Reinhard"], {"default": "sRGB"}),
+                "tonemap": (["linear", "sRGB", "Reinhard"], {"default": "linear"}),
                 "start_frame": ("INT", {"default": 1001, "min": 0, "max": 9999}),
                 "overwrite": ("BOOLEAN", {"default": True}),
                 "save_workflow": (["ui", "api", "ui + api", "none"],),
+                "precision": (EXR_PRECISIONS, {"default": "float16"}),
+                "compression": (EXR_COMPRESSIONS, {"default": "ZIP (zip16)"}),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -310,58 +364,64 @@ class SaveEXRFrames:
 
     CATEGORY = "HQ-Image-Save"
 
-    def save_images(self, images, filepath, tonemap, start_frame, overwrite, save_workflow, prompt=None, extra_pnginfo=None):
+    # Signature updated to place precision and compression at the end of the positional arguments
+    def save_images(self, images, filepath, tonemap, start_frame, overwrite, save_workflow, precision="float16",
+                    compression="PIZ", prompt=None, extra_pnginfo=None):
         if os.path.splitext(os.path.normpath(filepath))[1].lower() != ".exr":
             raise Exception("Filepath needs to end in .exr or .EXR")
-        
+
         if os.path.isabs(os.path.dirname(os.path.normpath(filepath))):
             os.makedirs(os.path.dirname(os.path.normpath(filepath)), exist_ok=True)
         else:
             raise Exception("Invalid filepath")
-        
+
         results = list()
-        
+
         linear = images.cpu().numpy().astype(np.float32)
         if tonemap != "linear":
-            sRGBtoLinear(linear[...,:3]) # only convert RGB, not Alpha
+            sRGBtoLinear(linear[..., :3])  # only convert RGB, not Alpha
         if tonemap == "Reinhard":
-            linear[...,:3] = np.clip(linear[...,:3], 0, 0.999999)
-            linear[...,:3] = -linear[...,:3] / (linear[...,:3] - 1)
-        
+            linear[..., :3] = np.clip(linear[..., :3], 0, 0.999999)
+            linear[..., :3] = -linear[..., :3] / (linear[..., :3] - 1)
+
         bgr = linear.copy()
-        bgr[:,:,:,0] = linear[:,:,:,2] # flip RGB to BGR for opencv
-        bgr[:,:,:,2] = linear[:,:,:,0]
+        bgr[:, :, :, 0] = linear[:, :, :, 2]  # flip RGB to BGR for opencv
+        bgr[:, :, :, 2] = linear[:, :, :, 0]
         if bgr.shape[-1] > 3:
-            bgr[:,:,:,3] = np.clip(1 - linear[:,:,:,3], 0, 1) # invert alpha
-        
+            bgr[:, :, :, 3] = np.clip(1 - linear[:, :, :, 3], 0, 1)  # invert alpha
+
+        # Fetch OpenCV parameters
+        exr_params = get_exr_params(precision, compression)
+
         api_json = prompt if "api" in save_workflow else None
         ui_json = extra_pnginfo if "ui" in save_workflow else None
-        
-        if "%04d" not in filepath: # write first frame only
+
+        if "%04d" not in filepath:  # write first frame only
             writepath = os.path.normpath(filepath)
-            safe_write_exr(writepath, overwrite, bgr[0])
-            
+            safe_write_exr(writepath, overwrite, bgr[0], exr_params)
+
             if save_workflow != "none":
                 write_workflow(writepath, prompt=api_json, extra_pnginfo=ui_json)
         else:
             batch_size = bgr.shape[0]
-            
+
             if PROGRESS_BAR_ENABLED and batch_size > 1:
                 pbar = ProgressBar(batch_size)
             else:
                 pbar = None
-            
+
             for i in trange(batch_size, desc="saving images"):
                 writepath = os.path.normpath(filepath.replace("%04d", f"{start_frame + i:04}"))
-                safe_write_exr(writepath, overwrite, bgr[i])
-                
+                safe_write_exr(writepath, overwrite, bgr[i], exr_params)
+
                 if i < 1 and save_workflow != "none":
                     write_workflow(writepath, prompt=api_json, extra_pnginfo=ui_json)
-                
+
                 if pbar is not None:
                     pbar.update(1)
 
-        return { "ui": { "images": results } }
+        return {"ui": {"images": results}}
+
 
 class SaveTiff:
     def __init__(self):
